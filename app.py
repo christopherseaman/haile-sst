@@ -154,8 +154,60 @@ def init_db():
             event_data   TEXT,
             ts           TEXT DEFAULT (datetime('now'))
         );
+        CREATE TABLE IF NOT EXISTS screening_criteria (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            code        TEXT NOT NULL UNIQUE,
+            label       TEXT NOT NULL,
+            description TEXT,
+            category    TEXT DEFAULT 'inclusion',
+            sort_order  INTEGER DEFAULT 0,
+            active      INTEGER DEFAULT 1,
+            created_at  TEXT DEFAULT (datetime('now'))
+        );
+        CREATE TABLE IF NOT EXISTS criterion_decisions (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id    INTEGER NOT NULL REFERENCES sessions(id),
+            annotator_id  INTEGER NOT NULL REFERENCES annotators(id),
+            paper_id      TEXT NOT NULL REFERENCES papers(id),
+            criterion_id  INTEGER NOT NULL REFERENCES screening_criteria(id),
+            judgment      TEXT NOT NULL,
+            notes         TEXT,
+            decided_at    TEXT DEFAULT (datetime('now')),
+            UNIQUE(session_id, criterion_id)
+        );
+        CREATE TABLE IF NOT EXISTS outcome_assessments (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id       INTEGER NOT NULL REFERENCES sessions(id),
+            annotator_id     INTEGER NOT NULL REFERENCES annotators(id),
+            paper_id         TEXT NOT NULL REFERENCES papers(id),
+            outcome_name     TEXT NOT NULL,
+            is_reported      INTEGER DEFAULT 0,
+            is_extractable   INTEGER DEFAULT 0,
+            comparison_groups TEXT,
+            notes            TEXT,
+            saved_at         TEXT DEFAULT (datetime('now')),
+            UNIQUE(session_id, outcome_name)
+        );
         """)
     _seed_papers()
+    _seed_criteria()
+
+
+def _seed_criteria():
+    defaults = [
+        ("POP_ALZ",      "Population includes adults with AD or MCI",                  None, "inclusion", 1),
+        ("BIO_BLOOD",    "Study reports blood-based biomarker data",                    None, "inclusion", 2),
+        ("CMP_PRESENT",  "Comparator or control group is present",                     None, "inclusion", 3),
+        ("OUTCOME_QUANT","Quantitative outcome data is reported",                      None, "inclusion", 4),
+        ("DESIGN_OK",    "Appropriate study design (not case report/editorial/review)", None, "inclusion", 5),
+        ("LANG_ENG",     "Full text available in English",                             None, "exclusion", 6),
+    ]
+    with get_db() as db:
+        n = db.execute("SELECT COUNT(*) FROM screening_criteria").fetchone()[0]
+        if n == 0:
+            db.executemany(
+                "INSERT INTO screening_criteria (code,label,description,category,sort_order) VALUES (?,?,?,?,?)",
+                defaults)
 
 
 def _seed_papers():
@@ -356,8 +408,14 @@ def session_data(sid):
         scr = db.execute("SELECT * FROM screening_decisions WHERE session_id=?", (sid,)).fetchall()
         ext = db.execute("SELECT * FROM pico_extractions WHERE session_id=?", (sid,)).fetchall()
         hls = db.execute("SELECT * FROM highlights WHERE session_id=?", (sid,)).fetchall()
+        cd = db.execute("""SELECT cd.*, sc.code, sc.label FROM criterion_decisions cd
+                           JOIN screening_criteria sc ON sc.id=cd.criterion_id
+                           WHERE cd.session_id=?""", (sid,)).fetchall()
+        oa = db.execute("SELECT * FROM outcome_assessments WHERE session_id=?", (sid,)).fetchall()
         return jsonify({"session":dict(sess),"screening":[dict(r) for r in scr],
-                        "extractions":[dict(r) for r in ext],"highlights":[dict(r) for r in hls]})
+                        "extractions":[dict(r) for r in ext],"highlights":[dict(r) for r in hls],
+                        "criterion_decisions":[dict(r) for r in cd],
+                        "outcome_assessments":[dict(r) for r in oa]})
 
 
 # ── Annotation API ────────────────────────────────────────────────────────────
@@ -428,6 +486,99 @@ def delete_highlight(hlid):
     with get_db() as db:
         db.execute("DELETE FROM highlights WHERE id=?", (hlid,))
     return jsonify({"deleted":hlid})
+
+
+# ── Criteria API ──────────────────────────────────────────────────────────────
+
+@app.route("/api/criteria")
+@require_access
+def list_criteria():
+    with get_db() as db:
+        rows = db.execute("SELECT * FROM screening_criteria WHERE active=1 ORDER BY sort_order,id").fetchall()
+        return jsonify([dict(r) for r in rows])
+
+@app.route("/api/criteria", methods=["POST"])
+@require_admin
+def create_criterion():
+    data = request.json
+    if not data.get("code") or not data.get("label"):
+        return jsonify({"error":"code and label required"}), 400
+    with get_db() as db:
+        try:
+            cur = db.execute(
+                "INSERT INTO screening_criteria (code,label,description,category,sort_order) VALUES (?,?,?,?,?)",
+                (data["code"],data["label"],data.get("description"),
+                 data.get("category","inclusion"),data.get("sort_order",0)))
+            return jsonify({"id":cur.lastrowid})
+        except sqlite3.IntegrityError:
+            return jsonify({"error":"Duplicate code"}), 409
+
+@app.route("/api/criteria/<int:cid>", methods=["PUT"])
+@require_admin
+def update_criterion(cid):
+    data = request.json
+    with get_db() as db:
+        db.execute("UPDATE screening_criteria SET label=?,description=?,category=?,sort_order=? WHERE id=?",
+                   (data.get("label"),data.get("description"),data.get("category"),data.get("sort_order"),cid))
+        return jsonify({"updated":cid})
+
+@app.route("/api/criteria/<int:cid>", methods=["DELETE"])
+@require_admin
+def delete_criterion(cid):
+    with get_db() as db:
+        db.execute("UPDATE screening_criteria SET active=0 WHERE id=?", (cid,))
+        return jsonify({"deactivated":cid})
+
+
+# ── Criterion Decisions API ───────────────────────────────────────────────────
+
+@app.route("/api/criterion-decisions", methods=["POST"])
+@require_access
+def save_criterion_decisions():
+    data = request.json
+    if not all(data.get(k) for k in ["session_id","annotator_id","paper_id","judgments"]):
+        return jsonify({"error":"session_id, annotator_id, paper_id, judgments required"}), 400
+    with get_db() as db:
+        for j in data["judgments"]:
+            if j.get("judgment") not in ("met","not_met","unclear"):
+                continue
+            db.execute("""INSERT INTO criterion_decisions (session_id,annotator_id,paper_id,criterion_id,judgment,notes)
+                          VALUES (?,?,?,?,?,?)
+                          ON CONFLICT(session_id,criterion_id)
+                          DO UPDATE SET judgment=excluded.judgment,notes=excluded.notes,decided_at=datetime('now')""",
+                       (data["session_id"],data["annotator_id"],data["paper_id"],
+                        j["criterion_id"],j["judgment"],j.get("notes","")))
+        return jsonify({"saved":len(data["judgments"])})
+
+
+# ── Outcome Assessments API ──────────────────────────────────────────────────
+
+@app.route("/api/outcome-assessments", methods=["POST"])
+@require_access
+def save_outcome_assessments():
+    data = request.json
+    if not all(data.get(k) for k in ["session_id","annotator_id","paper_id","outcomes"]):
+        return jsonify({"error":"session_id, annotator_id, paper_id, outcomes required"}), 400
+    with get_db() as db:
+        for o in data["outcomes"]:
+            if not o.get("outcome_name","").strip():
+                continue
+            db.execute("""INSERT INTO outcome_assessments (session_id,annotator_id,paper_id,outcome_name,is_reported,is_extractable,comparison_groups,notes)
+                          VALUES (?,?,?,?,?,?,?,?)
+                          ON CONFLICT(session_id,outcome_name)
+                          DO UPDATE SET is_reported=excluded.is_reported,is_extractable=excluded.is_extractable,
+                                        comparison_groups=excluded.comparison_groups,notes=excluded.notes,saved_at=datetime('now')""",
+                       (data["session_id"],data["annotator_id"],data["paper_id"],
+                        o["outcome_name"].strip(),o.get("is_reported",0),o.get("is_extractable",0),
+                        o.get("comparison_groups",""),o.get("notes","")))
+        return jsonify({"saved":len(data["outcomes"])})
+
+@app.route("/api/outcome-assessments/<int:oaid>", methods=["DELETE"])
+@require_access
+def delete_outcome_assessment(oaid):
+    with get_db() as db:
+        db.execute("DELETE FROM outcome_assessments WHERE id=?", (oaid,))
+    return jsonify({"deleted":oaid})
 
 
 # ── Stats ─────────────────────────────────────────────────────────────────────
@@ -550,6 +701,91 @@ def export_extractions_csv():
     return Response(buf.getvalue(), mimetype="text/csv",
                     headers={"Content-Disposition":"attachment;filename=extractions.csv"})
 
+@app.route("/api/export/criterion-decisions")
+@require_admin
+def export_criterion_decisions():
+    with get_db() as db:
+        rows = db.execute("""
+            SELECT cd.id,a.name annotator_name,a.email,a.role,
+                   cd.paper_id,p.domain,sc.code criterion_code,sc.label criterion_label,
+                   cd.judgment,cd.notes,cd.decided_at,
+                   s.started_at,s.completed_at,s.duration_sec,s.status
+            FROM criterion_decisions cd
+            JOIN annotators a ON a.id=cd.annotator_id
+            JOIN papers p ON p.id=cd.paper_id
+            JOIN sessions s ON s.id=cd.session_id
+            JOIN screening_criteria sc ON sc.id=cd.criterion_id
+            ORDER BY p.domain,cd.paper_id,a.name,sc.sort_order
+        """).fetchall()
+        return jsonify([dict(r) for r in rows])
+
+@app.route("/api/export/csv/criterion-decisions")
+@require_admin
+def export_criterion_decisions_csv():
+    import csv, io
+    with get_db() as db:
+        rows = db.execute("""
+            SELECT a.name,a.email,a.role,cd.paper_id,p.domain,
+                   sc.code criterion_code,sc.label criterion_label,
+                   cd.judgment,cd.notes,cd.decided_at,s.duration_sec,s.status
+            FROM criterion_decisions cd
+            JOIN annotators a ON a.id=cd.annotator_id
+            JOIN papers p ON p.id=cd.paper_id
+            JOIN sessions s ON s.id=cd.session_id
+            JOIN screening_criteria sc ON sc.id=cd.criterion_id
+            ORDER BY p.domain,cd.paper_id,a.name,sc.sort_order
+        """).fetchall()
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["annotator_name","email","role","paper_id","domain",
+                "criterion_code","criterion_label","judgment","notes",
+                "decided_at","duration_sec","status"])
+    w.writerows([list(r) for r in rows])
+    return Response(buf.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition":"attachment;filename=criterion_decisions.csv"})
+
+@app.route("/api/export/outcome-assessments")
+@require_admin
+def export_outcome_assessments():
+    with get_db() as db:
+        rows = db.execute("""
+            SELECT oa.id,a.name annotator_name,a.email,a.role,
+                   oa.paper_id,p.domain,oa.outcome_name,
+                   oa.is_reported,oa.is_extractable,oa.comparison_groups,
+                   oa.notes,oa.saved_at,
+                   s.started_at,s.completed_at,s.duration_sec,s.status
+            FROM outcome_assessments oa
+            JOIN annotators a ON a.id=oa.annotator_id
+            JOIN papers p ON p.id=oa.paper_id
+            JOIN sessions s ON s.id=oa.session_id
+            ORDER BY p.domain,oa.paper_id,a.name,oa.outcome_name
+        """).fetchall()
+        return jsonify([dict(r) for r in rows])
+
+@app.route("/api/export/csv/outcome-assessments")
+@require_admin
+def export_outcome_assessments_csv():
+    import csv, io
+    with get_db() as db:
+        rows = db.execute("""
+            SELECT a.name,a.email,a.role,oa.paper_id,p.domain,
+                   oa.outcome_name,oa.is_reported,oa.is_extractable,
+                   oa.comparison_groups,oa.notes,oa.saved_at,s.duration_sec
+            FROM outcome_assessments oa
+            JOIN annotators a ON a.id=oa.annotator_id
+            JOIN papers p ON p.id=oa.paper_id
+            JOIN sessions s ON s.id=oa.session_id
+            ORDER BY p.domain,oa.paper_id,a.name,oa.outcome_name
+        """).fetchall()
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["annotator_name","email","role","paper_id","domain",
+                "outcome_name","is_reported","is_extractable",
+                "comparison_groups","notes","saved_at","duration_sec"])
+    w.writerows([list(r) for r in rows])
+    return Response(buf.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition":"attachment;filename=outcome_assessments.csv"})
+
 
 # ── Admin dashboard (HTML) ────────────────────────────────────────────────────
 
@@ -638,6 +874,8 @@ tr:hover td{{background:#1a1d27}}
 <div class="export-links">
   <a href="/api/export/csv/screening?admin_token={ADMIN_TOKEN}">⬇ Screening CSV</a>
   <a href="/api/export/csv/extractions?admin_token={ADMIN_TOKEN}">⬇ Extractions CSV</a>
+  <a href="/api/export/csv/criterion-decisions?admin_token={ADMIN_TOKEN}">⬇ Criterion Decisions CSV</a>
+  <a href="/api/export/csv/outcome-assessments?admin_token={ADMIN_TOKEN}">⬇ Outcome Assessments CSV</a>
   <a href="/api/export/screening?admin_token={ADMIN_TOKEN}">⬇ Screening JSON</a>
   <a href="/api/export/extractions?admin_token={ADMIN_TOKEN}">⬇ Extractions JSON</a>
   <a href="/api/export/highlights?admin_token={ADMIN_TOKEN}">⬇ Highlights JSON</a>
